@@ -55,7 +55,11 @@ func OpenWAL(path string) (*WAL, error) {
 		return nil, fmt.Errorf("stat WAL %s: %w", path, err)
 	}
 
-	w := &WAL{file: f, path: path, size: info.Size()}
+	w := &WAL{
+		file: f,
+		path: path,
+		size: info.Size(),
+	}
 
 	if info.Size() == 0 {
 		if err := w.writeHeader(); err != nil {
