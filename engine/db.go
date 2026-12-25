@@ -47,6 +47,9 @@ type DB struct {
 	nextSeq int64
 
 	lastRecovery storage.RecoveryReport
+
+	// removeFile is os.Remove. Tests replace it to stop a cleanup partway.
+	removeFile func(string) error
 }
 
 // Open mounts a database at dataDir with DefaultOptions, creating the
@@ -70,9 +73,10 @@ func OpenWith(dataDir string, opts Options) (*DB, error) {
 	}
 
 	db := &DB{
-		mem:     memtable.New(),
-		dataDir: dataDir,
-		opts:    opts,
+		mem:        memtable.New(),
+		dataDir:    dataDir,
+		opts:       opts,
+		removeFile: os.Remove,
 	}
 
 	if err := db.loadSegments(); err != nil {

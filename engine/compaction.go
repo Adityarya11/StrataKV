@@ -99,10 +99,12 @@ func (db *DB) Compact() (CompactionResult, error) {
 	obsolete := db.segments
 	db.segments = []*storage.Segment{compacted}
 
-	for _, seg := range obsolete {
-		if err := os.Remove(seg.Path()); err != nil && !os.IsNotExist(err) {
-			// the index is already right, so a leftover file is only wasted
-			// space; report it
+	// oldest first: if this stops partway, the sources left on disk are the
+	// newest ones, so a tombstone is never gone before the value it hides
+	for _, seg := range slices.Backward(obsolete) {
+		if err := db.removeFile(seg.Path()); err != nil && !os.IsNotExist(err) {
+			// stop here and report it; removing newer sources past this one
+			// would break that order
 			return result, fmt.Errorf("compaction succeeded but %s could not be removed: %w",
 				seg.Name(), err)
 		}
