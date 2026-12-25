@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -279,6 +280,151 @@ func TestLegacyWALMigration(t *testing.T) {
 	}
 	if len(got) != 4 {
 		t.Fatalf("replayed %d records after migration, want 4", len(got))
+	}
+}
+
+var errDiskFull = errors.New("simulated full disk")
+
+// failNextWrite makes the next write to the log store only its first written
+// bytes and return errDiskFull. Later writes work again.
+func failNextWrite(w *WAL, written int) {
+	w.write = func(file *os.File, buf []byte) (int, error) {
+		w.write = (*os.File).Write
+
+		n, err := file.Write(buf[:written])
+		if err != nil {
+			return n, err
+		}
+		return n, errDiskFull
+	}
+}
+
+// reopenedKeys closes the log, opens it again and lists the keys it replays.
+func reopenedKeys(t *testing.T, w *WAL, path string) []string {
+	t.Helper()
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := OpenWAL(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+
+	records, report := collect(t, reopened)
+	if report.DiscardedBytes != 0 {
+		t.Errorf("recovery discarded %d bytes: %v", report.DiscardedBytes, report.TruncationCause)
+	}
+
+	var keys []string
+	for _, rec := range records {
+		keys = append(keys, string(rec.Key))
+	}
+	return keys
+}
+
+func TestFailedAppendKeepsLaterWrites(t *testing.T) {
+	// a full disk can cut an append short. What was written has to go, or
+	// recovery stops there and drops every later write, although each of those
+	// returned nil
+	batch := []Record{
+		{Key: []byte("lost1"), Value: []byte("value")},
+		{Key: []byte("lost2"), Value: []byte("value")},
+	}
+	firstRecord := EncodedLen(batch[0].Key, batch[0].Value)
+
+	for name, written := range map[string]int{
+		"nothing written":          0,
+		"cut inside the header":    5,
+		"cut inside the value":     firstRecord - 2,
+		"cut between two records":  firstRecord,
+		"cut in the second record": firstRecord + 5,
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, path := newWAL(t)
+
+			if err := w.Write(false, []byte("before"), []byte("v")); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+
+			failNextWrite(w, written)
+			if err := w.Append(batch, true); !errors.Is(err, errDiskFull) {
+				t.Fatalf("Append = %v, want the simulated full disk", err)
+			}
+
+			// more than one, and shorter than what the failed append left behind
+			for _, key := range []string{"after1", "after2"} {
+				if err := w.Write(false, []byte(key), nil); err != nil {
+					t.Fatalf("Write(%s): %v", key, err)
+				}
+			}
+
+			want := []string{"before", "after1", "after2"}
+			if got := reopenedKeys(t, w, path); !slices.Equal(got, want) {
+				t.Errorf("replayed %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestFailedResetKeepsLaterWrites(t *testing.T) {
+	// Reset empties the file and then writes a new header. Without one the log
+	// looks like the old format and is thrown away at the next open
+	for _, written := range []int{0, 5, 9} {
+		t.Run(fmt.Sprintf("header cut after %d bytes", written), func(t *testing.T) {
+			w, path := newWAL(t)
+
+			if err := w.Write(false, []byte("flushed"), []byte("v")); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+
+			failNextWrite(w, written)
+			if err := w.Reset(); !errors.Is(err, errDiskFull) {
+				t.Fatalf("Reset = %v, want the simulated full disk", err)
+			}
+
+			if err := w.Write(false, []byte("after"), []byte("v")); err != nil {
+				t.Fatalf("Write after the failed Reset: %v", err)
+			}
+
+			want := []string{"after"}
+			if got := reopenedKeys(t, w, path); !slices.Equal(got, want) {
+				t.Errorf("replayed %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestOpenRepairsHalfWrittenHeader(t *testing.T) {
+	// the program can also stop right after a header write was cut short. No
+	// record fits in so few bytes, so there is nothing to lose
+	for _, size := range []int{1, 5, 8, 9} {
+		t.Run(fmt.Sprintf("%d bytes", size), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "header.wal")
+
+			header := append([]byte(walMagic), 1, 0)
+			if err := os.WriteFile(path, header[:size], 0o644); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+
+			w, err := OpenWAL(path)
+			if err != nil {
+				t.Fatalf("OpenWAL: %v", err)
+			}
+			defer w.Close()
+			collect(t, w)
+
+			if err := w.Write(false, []byte("after"), []byte("v")); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+
+			want := []string{"after"}
+			if got := reopenedKeys(t, w, path); !slices.Equal(got, want) {
+				t.Errorf("replayed %q, want %q", got, want)
+			}
+		})
 	}
 }
 

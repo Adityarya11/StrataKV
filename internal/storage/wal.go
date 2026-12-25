@@ -28,7 +28,13 @@ type WAL struct {
 	mu   sync.Mutex
 	file *os.File
 	path string
-	size int64 // bytes currently in the file, header included
+
+	// size is where the next append goes: the end of the last complete one,
+	// header included. 0 means the header still has to be written.
+	size int64
+
+	// write is File.Write. Tests replace it to make a write fail partway.
+	write func(file *os.File, buf []byte) (int, error)
 }
 
 // RecoveryReport is what Recover found. DiscardedBytes above zero means an
@@ -56,12 +62,15 @@ func OpenWAL(path string) (*WAL, error) {
 	}
 
 	w := &WAL{
-		file: f,
-		path: path,
-		size: info.Size(),
+		file:  f,
+		path:  path,
+		size:  info.Size(),
+		write: (*os.File).Write,
 	}
 
-	if info.Size() == 0 {
+	// a file shorter than the header is new, or its header was cut short. No
+	// record fits in it, not even one in the old format
+	if info.Size() < int64(walHeaderSize) {
 		if err := w.writeHeader(); err != nil {
 			f.Close()
 			return nil, err
@@ -71,8 +80,8 @@ func OpenWAL(path string) (*WAL, error) {
 		return nil, err
 	}
 
-	// park the offset at the end. writeHeader uses WriteAt, which doesn't move
-	// it, so a write before Recover would land on top of the header
+	// park the offset at the end, or a write before Recover would land on top of
+	// the header
 	if err := w.seekToEnd(); err != nil {
 		f.Close()
 		return nil, err
@@ -86,7 +95,10 @@ func (w *WAL) writeHeader() error {
 	hdr = append(hdr, walMagic...)
 	hdr = binary.LittleEndian.AppendUint16(hdr, walVersion)
 
-	if _, err := w.file.WriteAt(hdr, 0); err != nil {
+	if _, err := w.file.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind WAL: %w", err)
+	}
+	if _, err := w.write(w.file, hdr); err != nil {
 		return fmt.Errorf("write WAL header: %w", err)
 	}
 	if err := w.file.Sync(); err != nil {
@@ -139,7 +151,7 @@ func (w *WAL) Write(tombstone bool, key, value []byte) error {
 // pending, so recovery applies all of them or none. It is a single write and at
 // most one fsync, which is why a batch is cheaper than separate writes. With
 // sync false the data sits in the page cache until the next Sync, Reset or
-// Close.
+// Close. If the write fails, none of the records stay in the log.
 func (w *WAL) Append(recs []Record, sync bool) error {
 	if len(recs) == 0 {
 		return nil
@@ -147,6 +159,14 @@ func (w *WAL) Append(recs []Record, sync bool) error {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	// a Reset that failed after emptying the file leaves no header, and a log
+	// without one is read as the old format
+	if w.size == 0 {
+		if err := w.writeHeader(); err != nil {
+			return err
+		}
+	}
 
 	size := 0
 	for _, rec := range recs {
@@ -159,11 +179,10 @@ func (w *WAL) Append(recs []Record, sync bool) error {
 		buf = AppendRecord(buf, rec)
 	}
 
-	n, err := w.file.Write(buf)
-	w.size += int64(n)
-	if err != nil {
-		return fmt.Errorf("append to WAL: %w", err)
+	if _, err := w.write(w.file, buf); err != nil {
+		return fmt.Errorf("append to WAL: %w", errors.Join(err, w.undoAppend()))
 	}
+	w.size += int64(len(buf))
 
 	if !sync {
 		return nil
@@ -173,6 +192,13 @@ func (w *WAL) Append(recs []Record, sync bool) error {
 	}
 
 	return nil
+}
+
+// undoAppend removes what a failed append wrote. Left in place, recovery would
+// stop there and drop every later record. It seeks back even if the truncate
+// fails, so that the next append overwrites the leftover.
+func (w *WAL) undoAppend() error {
+	return errors.Join(w.file.Truncate(w.size), w.seekToEnd())
 }
 
 // Sync flushes the log to disk.
@@ -273,8 +299,9 @@ func (w *WAL) replay(offset int64, apply func(bool, []byte, []byte)) (RecoveryRe
 	return report, nil
 }
 
+// seekToEnd moves to where the next append goes.
 func (w *WAL) seekToEnd() error {
-	if _, err := w.file.Seek(0, io.SeekEnd); err != nil {
+	if _, err := w.file.Seek(w.size, io.SeekStart); err != nil {
 		return fmt.Errorf("seek to WAL end: %w", err)
 	}
 	return nil
@@ -402,8 +429,8 @@ func (w *WAL) rewrite(records []Record) error {
 	}
 	syncDir(filepath.Dir(w.path))
 
-	// not O_APPEND: Reset truncates the file and writes the header at offset 0,
-	// and an append-only handle can't do either on every platform
+	// not O_APPEND: Reset has to truncate the file, which Windows refuses on such
+	// a handle, and a failed append has to seek back
 	reopened, err := os.OpenFile(w.path, os.O_RDWR, 0o644)
 	if err != nil {
 		return fmt.Errorf("reopen rewritten WAL: %w", err)
@@ -416,7 +443,8 @@ func (w *WAL) rewrite(records []Record) error {
 }
 
 // Reset empties the log once its contents are safe in a segment. It truncates
-// in place, so there is never a moment with no log file.
+// in place, so there is never a moment with no log file. If writing the new
+// header fails, the next Append tries again.
 func (w *WAL) Reset() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -424,14 +452,9 @@ func (w *WAL) Reset() error {
 	if err := w.file.Truncate(0); err != nil {
 		return fmt.Errorf("truncate WAL: %w", err)
 	}
-	if _, err := w.file.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("rewind WAL: %w", err)
-	}
-	if err := w.writeHeader(); err != nil {
-		return err
-	}
+	w.size = 0
 
-	return w.seekToEnd()
+	return w.writeHeader()
 }
 
 // Close syncs and closes the log.
