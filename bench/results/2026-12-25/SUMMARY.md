@@ -189,8 +189,7 @@ doubles the pause. These merges reclaim nothing, because every key is unique. [`
   in the raw output. The harness wasn't changed, so nothing is superseded.
 - `flushes` is the segment count at the end minus the count after the load, so it covers
   the 2 s warm-up too.
-- WhatsApp (with its embedded web view), the Zed editor and other small background
-  programs were open. No browser was.
+- Some background programs were open, but no browser.
 - Not measured: a flush at 16 or 64 MiB under workload load, the number of fsyncs
   `interval` really issued, workload A without compaction at 20k records, data lost in a
   power cut, cold-cache reads, databases over about 180 MiB on disk, other machines.
