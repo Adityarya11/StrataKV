@@ -10,7 +10,7 @@ which stay on my machine. "Arithmetic" marks a figure worked out from measured o
 
 ### D1: Why a disk round trip on every Put, and what should a cache use?
 
-Status: Proposed
+Status: Decided (Aditya, 2026-12-25)
 
 Problem: `Put` returning nil should mean the write is safe, and only an fsync makes it safe
 from a power cut. An fsync takes milliseconds and the rest of a write takes microseconds. A
@@ -89,7 +89,7 @@ What would change it:
 
 ### D2: Why 1 MiB, and should it move with traffic?
 
-Status: Proposed
+Status: Decided (Aditya, 2026-12-25)
 
 Problem: The memtable is flushed to a segment when it reaches `MemTableSize`. A small limit
 means many flushes and many segments. A big one means longer pauses, more memory, more log
@@ -180,7 +180,7 @@ program only ever rewrites a few hot keys, no size setting bounds the log. It ha
 
 ### D3: How is auto-compaction triggered?
 
-Status: Proposed
+Status: Decided (Aditya, 2026-12-25)
 
 Problem: Every flush adds a segment, and overwritten values and tombstones stay on disk until
 a compaction. In v2.0.0 nothing ran one unless the program called `Compact`. Compaction is a
@@ -265,7 +265,7 @@ What would change it:
 
 ### D4: Why no group commit?
 
-Status: Proposed
+Status: Decided (Aditya, 2026-12-25)
 
 Problem: When several goroutines call `Put` at once under `SyncAlways`, each waits for its own
 fsync, one after another. Group commit would let them share one.
@@ -323,7 +323,7 @@ unrelated requests is the usual case. I haven't measured that load, so I would s
 
 ### D5: Why a hash map memtable, not a skip list?
 
-Status: Proposed
+Status: Decided (Aditya, 2026-12-25)
 
 Problem: The memtable takes every write and answers every read first. LSM engines usually use
 a skip list there because it keeps keys sorted. StrataKV uses a Go `map`.
@@ -370,7 +370,7 @@ wouldn't change it, since sorting at flush is enough for those.
 
 ### D6: Why `(value, found, err)` instead of an `ErrNotFound` sentinel?
 
-Status: Proposed
+Status: Decided (Aditya, 2026-12-25)
 
 Problem: A `Get` ends in one of three ways: here is the value, the key isn't there, or the read
 failed. v1 returned `(value, bool)`, so a failed read looked like a missing key. The
