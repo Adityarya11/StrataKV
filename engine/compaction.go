@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/Adityarya11/StrataKV/v2/internal/memtable"
 	"github.com/Adityarya11/StrataKV/v2/internal/storage"
@@ -19,6 +20,10 @@ type CompactionResult struct {
 
 	BytesBefore int64
 	BytesAfter  int64
+
+	// Duration is the whole call, including the initial flush. It starts once
+	// the write lock is held, so it is how long other callers were blocked.
+	Duration time.Duration
 }
 
 // Compact merges every segment into one. It keeps the newest version of each
@@ -30,11 +35,63 @@ type CompactionResult struct {
 // still stands. The files left behind stay part of the database, and the next
 // Compact merges them again and retries the deletes.
 //
-// It holds the write lock the whole time, so reads and writes wait.
+// It holds the write lock the whole time, so reads and writes wait. With fewer
+// than two segments there is nothing to merge, and the call isn't counted in
+// Stats.
 func (db *DB) Compact() (CompactionResult, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
+	return db.compactLocked()
+}
+
+// maybeCompactLocked compacts if there are enough segments. A failure goes to
+// Stats and not to the caller, whose write is already durable. Caller holds
+// db.mu.
+func (db *DB) maybeCompactLocked() {
+	threshold := db.opts.CompactAfterSegments
+	if threshold == 0 {
+		return
+	}
+	if len(db.segments) < max(threshold, db.autoCompactRetryAt) {
+		return
+	}
+
+	if _, err := db.compactLocked(); err != nil {
+		db.autoCompactionFailures++
+		db.autoCompactionErr = err
+
+		// without this wait, one damaged segment would make every flush
+		// re-read the whole database
+		db.autoCompactRetryAt = len(db.segments) + threshold
+	}
+}
+
+// compactLocked runs one compaction, times it and records a success. Caller
+// holds db.mu.
+func (db *DB) compactLocked() (CompactionResult, error) {
+	start := time.Now()
+	result, err := db.mergeSegmentsLocked()
+	result.Duration = time.Since(start)
+
+	if err != nil {
+		return result, err
+	}
+	if result.SegmentsMerged == 0 {
+		return result, nil
+	}
+
+	db.compactions++
+	db.lastCompaction = result
+	db.autoCompactionErr = nil
+	db.autoCompactRetryAt = 0
+
+	return result, nil
+}
+
+// mergeSegmentsLocked is the compaction itself. It calls flushLocked directly,
+// so its own flush can't start another compaction. Caller holds db.mu.
+func (db *DB) mergeSegmentsLocked() (CompactionResult, error) {
 	var result CompactionResult
 
 	// flush first so the memtable is part of the merge

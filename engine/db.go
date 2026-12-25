@@ -57,6 +57,15 @@ type DB struct {
 
 	lastRecovery storage.RecoveryReport
 
+	compactions            int
+	lastCompaction         CompactionResult
+	autoCompactionFailures int
+	autoCompactionErr      error
+
+	// autoCompactRetryAt is the segment count at which automatic compaction may
+	// run again after a failure. 0 when the last compaction worked.
+	autoCompactRetryAt int
+
 	// removeFile is os.Remove. Tests replace it to stop a cleanup partway.
 	removeFile func(string) error
 }
@@ -269,7 +278,23 @@ func (db *DB) maybeFlushLocked() error {
 		return nil
 	}
 
-	return db.flushLocked()
+	return db.flushAndCheckLocked()
+}
+
+// flushAndCheckLocked flushes, then compacts if that added a segment and there
+// are now enough of them. The segment count only grows at a flush, so checking
+// here needs no timer or goroutine. Caller holds db.mu.
+func (db *DB) flushAndCheckLocked() error {
+	before := len(db.segments)
+	if err := db.flushLocked(); err != nil {
+		return err
+	}
+
+	if len(db.segments) > before {
+		db.maybeCompactLocked()
+	}
+
+	return nil
 }
 
 // flushLocked writes the buffer to a new segment and resets the log.
@@ -314,7 +339,7 @@ func (db *DB) Flush() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	return db.flushLocked()
+	return db.flushAndCheckLocked()
 }
 
 // Stats describes the database's current on-disk and in-memory shape.
@@ -325,11 +350,16 @@ type Stats struct {
 	MemTableBytes  int // what flushing the buffer would write
 	LegacySegments int // pre-checksum format; rewritten by the next compaction
 
+	Compactions            int              // successful, manual or automatic, since Open
+	AutoCompactionFailures int              // failed automatic attempts since Open
+	LastCompaction         CompactionResult // last successful compaction
+	AutoCompactionErr      error            // last automatic failure; nil after a success
+
 	Recovery storage.RecoveryReport
 }
 
 // Stats snapshots the database's shape. This is the hook for deciding when to
-// compact.
+// compact, and for noticing that automatic compaction is failing.
 func (db *DB) Stats() Stats {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
@@ -338,7 +368,13 @@ func (db *DB) Stats() Stats {
 		Segments:      len(db.segments),
 		MemTableKeys:  db.mem.Len(),
 		MemTableBytes: db.mem.ApproximateSize(),
-		Recovery:      db.lastRecovery,
+
+		Compactions:            db.compactions,
+		AutoCompactionFailures: db.autoCompactionFailures,
+		LastCompaction:         db.lastCompaction,
+		AutoCompactionErr:      db.autoCompactionErr,
+
+		Recovery: db.lastRecovery,
 	}
 
 	for _, seg := range db.segments {

@@ -620,6 +620,12 @@ func TestInvalidOptionsRejected(t *testing.T) {
 		"rate of zero":      {MemTableSize: 1 << 20, FilterFalsePositiveRate: 0},
 		"rate of one":       {MemTableSize: 1 << 20, FilterFalsePositiveRate: 1},
 		"unknown sync mode": {MemTableSize: 1 << 20, FilterFalsePositiveRate: 0.01, Sync: 99},
+		"negative compaction trigger": {
+			MemTableSize: 1 << 20, FilterFalsePositiveRate: 0.01, CompactAfterSegments: -1,
+		},
+		"compact after one segment": {
+			MemTableSize: 1 << 20, FilterFalsePositiveRate: 0.01, CompactAfterSegments: 1,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			// a default nobody asked for would be worse than an error: the caller
@@ -628,5 +634,219 @@ func TestInvalidOptionsRejected(t *testing.T) {
 				t.Errorf("OpenWith = %v, want ErrInvalidOptions", err)
 			}
 		})
+	}
+}
+
+// openAutoCompacting opens a database that flushes about every 1 KiB of writes
+// and compacts once it has compactAfter segments.
+func openAutoCompacting(t *testing.T, dir string, compactAfter int) *engine.DB {
+	t.Helper()
+
+	opts := engine.DefaultOptions()
+	opts.MemTableSize = 1 << 10
+	opts.CompactAfterSegments = compactAfter
+
+	db, err := engine.OpenWith(dir, opts)
+	if err != nil {
+		t.Fatalf("OpenWith: %v", err)
+	}
+
+	return db
+}
+
+// churn mixes puts, overwrites, deletes, batches and explicit flushes, and
+// calls afterWrite each time one returns. It returns the live keys with their
+// newest values, and the keys it left deleted.
+func churn(t *testing.T, db *engine.DB, afterWrite func()) (live map[string]string, deleted map[string]bool) {
+	t.Helper()
+
+	live = make(map[string]string)
+	deleted = make(map[string]bool)
+	padding := strings.Repeat("x", 100)
+
+	// 40 keys over 600 rounds, so every key is overwritten many times
+	for i := range 600 {
+		key := fmt.Sprintf("key%02d", i%40)
+		value := fmt.Sprintf("round%03d-%s", i, padding)
+
+		switch {
+		case i%7 == 0:
+			if err := db.Delete([]byte(key)); err != nil {
+				t.Fatalf("Delete(%s): %v", key, err)
+			}
+			delete(live, key)
+			deleted[key] = true
+		case i%11 == 0:
+			batch := db.NewBatch()
+			if err := batch.Put([]byte(key), []byte(value)); err != nil {
+				t.Fatalf("Batch.Put(%s): %v", key, err)
+			}
+			if err := batch.Commit(); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			live[key] = value
+			delete(deleted, key)
+		default:
+			mustPut(t, db, key, value)
+			live[key] = value
+			delete(deleted, key)
+		}
+		afterWrite()
+
+		if i%50 == 0 {
+			if err := db.Flush(); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+			afterWrite()
+		}
+	}
+
+	return live, deleted
+}
+
+// checkContents compares every key churn touched with what db returns.
+func checkContents(t *testing.T, db *engine.DB, live map[string]string, deleted map[string]bool) {
+	t.Helper()
+
+	for key, want := range live {
+		if got, found := mustGet(t, db, key); !found || got != want {
+			t.Errorf("Get(%s) = %q, %v; want %q, true", key, got, found, want)
+		}
+	}
+	for key := range deleted {
+		if got, found := mustGet(t, db, key); found {
+			t.Errorf("Get(%s) = %q, want it to stay deleted", key, got)
+		}
+	}
+}
+
+func TestAutoCompactionOffByDefault(t *testing.T) {
+	opts := engine.DefaultOptions()
+	opts.MemTableSize = 1 << 10
+
+	db, err := engine.OpenWith(t.TempDir(), opts)
+	if err != nil {
+		t.Fatalf("OpenWith: %v", err)
+	}
+	defer db.Close()
+
+	// each value fills the memtable by itself, so every Put is one flush
+	const flushes = 20
+	value := strings.Repeat("x", opts.MemTableSize)
+	for i := range flushes {
+		mustPut(t, db, fmt.Sprintf("key%02d", i), value)
+	}
+
+	stats := db.Stats()
+	if stats.Segments != flushes {
+		t.Errorf("Segments = %d after %d flushes, want one each", stats.Segments, flushes)
+	}
+	if stats.Compactions != 0 {
+		t.Errorf("Compactions = %d with the option off, want 0", stats.Compactions)
+	}
+}
+
+func TestAutoCompactionBoundsSegmentCount(t *testing.T) {
+	const compactAfter = 4
+
+	db := openAutoCompacting(t, t.TempDir(), compactAfter)
+	defer db.Close()
+
+	live, deleted := churn(t, db, func() {
+		if got := db.Stats().Segments; got >= compactAfter {
+			t.Fatalf("Segments = %d after a write returned, want at most %d", got, compactAfter-1)
+		}
+	})
+
+	stats := db.Stats()
+	// the first needs 4 flushes and each later one 3 more, so 7 means at least 22
+	if stats.Compactions < 7 {
+		t.Errorf("Compactions = %d, want at least 7", stats.Compactions)
+	}
+	if stats.LastCompaction.TombstonesPurged == 0 {
+		t.Error("the last compaction purged no tombstones")
+	}
+	if stats.AutoCompactionErr != nil {
+		t.Errorf("AutoCompactionErr = %v, want nil", stats.AutoCompactionErr)
+	}
+	checkContents(t, db, live, deleted)
+}
+
+func TestAutoCompactionSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+
+	db := openAutoCompacting(t, dir, 4)
+	live, deleted := churn(t, db, func() {})
+	if db.Stats().Compactions == 0 {
+		t.Fatal("nothing was compacted, so the reopen would prove nothing")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened := openAutoCompacting(t, dir, 4)
+	defer reopened.Close()
+	checkContents(t, reopened, live, deleted)
+}
+
+func TestAutoCompactionFailureDoesNotFailWrites(t *testing.T) {
+	dir := t.TempDir()
+	db := openAutoCompacting(t, dir, 4)
+	defer db.Close()
+
+	// each value fills the memtable by itself, so every Put is one flush
+	value := strings.Repeat("x", 1<<10)
+	for i := range 3 {
+		mustPut(t, db, fmt.Sprintf("key%d", i), value)
+	}
+
+	originals := segments(t, dir)
+	if len(originals) != 3 {
+		t.Fatalf("%d segments before the damage, want 3", len(originals))
+	}
+
+	// ReadDir sorts by name and the names are zero padded, so the first is the
+	// oldest. Byte 64 is inside its only record
+	oldest := filepath.Join(dir, originals[0])
+	data, err := os.ReadFile(oldest)
+	if err != nil {
+		t.Fatalf("read segment: %v", err)
+	}
+	data[64] ^= 0xFF
+	if err := os.WriteFile(oldest, data, 0o644); err != nil {
+		t.Fatalf("damage segment: %v", err)
+	}
+
+	// the fourth segment triggers the check; mustPut fails the test on an error
+	mustPut(t, db, "key3", value)
+
+	stats := db.Stats()
+	if stats.AutoCompactionFailures != 1 {
+		t.Errorf("AutoCompactionFailures = %d, want 1", stats.AutoCompactionFailures)
+	}
+	if stats.Compactions != 0 {
+		t.Errorf("Compactions = %d after a failed one, want 0", stats.Compactions)
+	}
+
+	// a read of the damaged key reports the same corruption
+	_, _, readErr := db.Get([]byte("key0"))
+	if readErr == nil {
+		t.Fatal("Get of the damaged record succeeded")
+	}
+	cause := readErr
+	for errors.Unwrap(cause) != nil {
+		cause = errors.Unwrap(cause)
+	}
+	if !errors.Is(stats.AutoCompactionErr, cause) {
+		t.Errorf("AutoCompactionErr = %v, want it to match %v", stats.AutoCompactionErr, cause)
+	}
+
+	for _, name := range originals {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("a failed automatic compaction removed %s: %v", name, err)
+		}
+	}
+	if got, found := mustGet(t, db, "key3"); !found || got != value {
+		t.Error("the write that triggered the failed compaction is not readable")
 	}
 }

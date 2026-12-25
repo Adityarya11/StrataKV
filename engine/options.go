@@ -52,6 +52,26 @@ type Options struct {
 	// bits per key at 0.01 and 14.4 at 0.001. It must be between 0 and 1.
 	// Default 0.01.
 	FilterFalsePositiveRate float64
+
+	// CompactAfterSegments compacts automatically. After a flush that leaves at
+	// least this many segments, the write or Flush that caused it also runs a
+	// Compact before returning. 0, the default, turns it off. Otherwise it must
+	// be at least 2.
+	//
+	// Each run costs the same as calling Compact:
+	//   - It is a full merge, and it blocks every read and write until it ends.
+	//   - It needs memory for at least twice the live data: every surviving
+	//     record, plus the new segment, which is built in memory first.
+	//   - It rewrites the whole database, however little changed.
+	//   - It makes point reads slower, because a segment has no index and a
+	//     read scans one large segment instead of a small one. Merging 10
+	//     segments took a read from 585 µs to 5.6 ms in the 2026-10-06 run
+	//     under bench/results.
+	//
+	// A failed run doesn't fail the write, which is already durable. Stats
+	// reports it in AutoCompactionFailures and AutoCompactionErr, and the next
+	// attempt waits until CompactAfterSegments more segments have built up.
+	CompactAfterSegments int
 }
 
 // DefaultOptions is the configuration Open uses.
@@ -76,6 +96,10 @@ func (o Options) validate() error {
 	}
 	if o.Sync != SyncAlways && o.Sync != SyncNever {
 		return fmt.Errorf("%w: unknown Sync mode %d", ErrInvalidOptions, int(o.Sync))
+	}
+	if o.CompactAfterSegments < 0 || o.CompactAfterSegments == 1 {
+		return fmt.Errorf("%w: CompactAfterSegments must be 0 or at least 2, got %d",
+			ErrInvalidOptions, o.CompactAfterSegments)
 	}
 
 	return nil

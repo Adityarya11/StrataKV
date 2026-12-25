@@ -102,9 +102,45 @@ func ExampleOpenWith() {
 	// compiled output
 }
 
+// CompactAfterSegments compacts for you, so segments don't pile up when nothing
+// calls Compact. The write that reaches the limit waits for the whole merge.
+func ExampleOptions_compactAfterSegments() {
+	dir, _ := os.MkdirTemp("", "stratakv")
+	defer os.RemoveAll(dir)
+
+	opts := engine.DefaultOptions()
+	opts.MemTableSize = 4096 // tiny, so this example produces several segments
+	opts.CompactAfterSegments = 4
+
+	db, err := engine.OpenWith(dir, opts)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	value := make([]byte, 256)
+	for i := range 200 {
+		if err := db.Put(fmt.Appendf(nil, "key:%03d", i), value); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	// a failed run doesn't fail the Put, so check for one here
+	stats := db.Stats()
+	if stats.AutoCompactionErr != nil {
+		log.Fatal(stats.AutoCompactionErr)
+	}
+	fmt.Println(stats.Compactions > 0)
+	fmt.Println(stats.Segments < opts.CompactAfterSegments)
+
+	// Output:
+	// true
+	// true
+}
+
 // Compact merges every segment into one, dropping overwritten versions and
-// applying deletes. Nothing calls it for you, so drive it from Stats or on a
-// schedule.
+// applying deletes. Nothing calls it for you unless you set
+// Options.CompactAfterSegments, so drive it from Stats or on a schedule.
 func ExampleDB_Compact() {
 	dir, _ := os.MkdirTemp("", "stratakv")
 	defer os.RemoveAll(dir)
