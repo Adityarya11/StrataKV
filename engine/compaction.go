@@ -26,6 +26,10 @@ type CompactionResult struct {
 // merge: every segment that could hold an older value is merged in the same
 // pass.
 //
+// If a merged segment can't be deleted, Compact returns an error but the merge
+// still stands. The files left behind stay part of the database, and the next
+// Compact merges them again and retries the deletes.
+//
 // It holds the write lock the whole time, so reads and writes wait.
 func (db *DB) Compact() (CompactionResult, error) {
 	db.mu.Lock()
@@ -101,10 +105,14 @@ func (db *DB) Compact() (CompactionResult, error) {
 
 	// oldest first: if this stops partway, the sources left on disk are the
 	// newest ones, so a tombstone is never gone before the value it hides
-	for _, seg := range slices.Backward(obsolete) {
+	for i, seg := range slices.Backward(obsolete) {
 		if err := db.removeFile(seg.Path()); err != nil && !os.IsNotExist(err) {
 			// stop here and report it; removing newer sources past this one
-			// would break that order
+			// would break that order. The ones still on disk stay in the index,
+			// so the next compaction covers them before it purges a tombstone
+			db.segments = append(db.segments, obsolete[:i+1]...)
+			db.sortSegments()
+
 			return result, fmt.Errorf("compaction succeeded but %s could not be removed: %w",
 				seg.Name(), err)
 		}
