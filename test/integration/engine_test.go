@@ -302,6 +302,51 @@ func TestOpenSurvivesTornWAL(t *testing.T) {
 	}
 }
 
+func TestOpensBlanLegacyWAL(t *testing.T) {
+	// blan-legacy.wal is blan-backend's real cache, written before the log had a
+	// header or checksums. Three cached program outputs were swapped for text of
+	// the same length, which keeps every offset and record intact.
+	//
+	// The count comes from decoding the file once with a separate script that
+	// walks [ flags 1B | keyLen 4B | valLen 4B | key | value ] from byte 0. The
+	// 23 records end exactly at the file's last byte, 1920: 19 cached outputs
+	// and 4 writes of the health key.
+	const legacyRecords = 23
+
+	original, err := os.ReadFile(filepath.Join("testdata", "blan-legacy.wal"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+
+	// opening migrates the log in place, so work on a copy
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "0001.wal"), original, 0o644); err != nil {
+		t.Fatalf("copy fixture: %v", err)
+	}
+
+	for _, wantMigrated := range []bool{true, false} {
+		db := open(t, dir)
+
+		recovery := db.Stats().Recovery
+		if recovery.MigratedFromLegacy != wantMigrated {
+			t.Errorf("MigratedFromLegacy = %v, want %v", recovery.MigratedFromLegacy, wantMigrated)
+		}
+		if recovery.RecordsApplied != legacyRecords {
+			t.Errorf("RecordsApplied = %d, want %d", recovery.RecordsApplied, legacyRecords)
+		}
+		if recovery.DiscardedBytes != 0 {
+			t.Errorf("DiscardedBytes = %d, want 0", recovery.DiscardedBytes)
+		}
+		if got, found := mustGet(t, db, "__stratakv_health__"); !found || got != "ok" {
+			t.Errorf("health key = %q, %v; want \"ok\", true", got, found)
+		}
+
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}
+}
+
 func TestCompactionMergesAndPurges(t *testing.T) {
 	dir := t.TempDir()
 	db := open(t, dir)
