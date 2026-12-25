@@ -187,6 +187,9 @@ reopened.
 
 - With memory before log, a failed log write would leave a value that readers can see and a
   restart forgets.
+- If a write that failed partway, on a full disk for example, stayed in the log, recovery would
+  stop there and drop every later write. `WAL.undoAppend` cuts it off and moves back to where it
+  started. `TestFailedAppendKeepsLaterWrites` covers it.
 - Without the pending flag, a crash halfway through a batch would apply the first half.
 - If the background goroutine cleared its "something was written" flag after the fsync and not
   before, a write landing during the fsync could be forgotten. That is why `syncPeriodically`
@@ -702,7 +705,7 @@ code couldn't tell "nothing is there" from "something went wrong".
   `internal/storage/segment.go`)
 - **Test:** `TestOptimalSizingHoldsTargetRate` measures the rate from 100 to 50,000 keys.
 
-### And the three that v2.0.0 still had
+### And the five that v2.0.0 still had
 
 Found later and fixed in v2.1.0:
 
@@ -711,6 +714,8 @@ Found later and fixed in v2.1.0:
 | a deleted key came back after a crash during `Compact` | sources were deleted newest first, so a tombstone could go before the value it hid | delete oldest first | `TestCompactionCrashDuringCleanupKeepsDeletesDeleted` |
 | a deleted key came back if `Compact` hadn't been able to delete an old file | the file was dropped from the list, so the next merge left it out and still dropped the tombstone | keep it in the list | `TestCompactionKeepsUndeletedSegmentsTracked` |
 | `Put` accepted a record over 64 MiB that couldn't be read back, and once flushed it made every `Compact` fail | the limit was only checked when reading | check when writing too | `TestOversizedPutRejected`, `TestOversizedBatchPutRejected`, `TestOversizedDeleteRejected` |
+| writes made after a failed log write were gone after a restart, although they had returned nil | the partial record stayed in the log and recovery stops at the first bad record | cut it off when the write fails | `TestFailedAppendKeepsLaterWrites`, `TestFailedResetKeepsLaterWrites` |
+| after upgrading a v1 log, the first flush failed, and on Linux later writes were gone after a restart | the upgraded log was reopened in append-only mode, where the header can't be rewritten | open it normally | `TestResetAfterMigrationKeepsLogUsable` |
 
 ## 9. What StrataKV doesn't do, and why
 
@@ -732,10 +737,8 @@ Found later and fixed in v2.1.0:
 
 These are weaknesses in the current code, not choices.
 
-- **A failed log write isn't undone.** If the disk fills up halfway through a record, the partial
-  record stays in the log. Later Puts go after it and return nil, but if the program restarts
-  before the next flush, recovery stops at the partial record and drops them. In the same way, a
-  `Put` whose fsync failed returns an error, but its record may be back after a restart.
+- **A failed fsync isn't undone.** A `Put` whose fsync failed returns an error, but its record is
+  already in the log and may be back after a restart.
 - **A damaged log header loses the log.** If any of the first 8 bytes change, the file looks like a
   v1 log. Nothing in it parses, so it is rewritten empty. `Stats().Recovery` reports the dropped
   bytes.

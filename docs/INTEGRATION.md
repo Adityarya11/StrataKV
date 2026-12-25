@@ -371,9 +371,8 @@ Semantics:
   ordered writes would.
 - `Commit` resets the batch on success, so you can refill and reuse it.
 - If the log write fails, nothing was applied and staged writes are **left in place**
-  so you can retry. Read §8 first: a retry after a full disk isn't safe until you
-  reopen. If only the flush after it fails, `Commit` also returns an error, but the
-  batch was stored and is now empty.
+  so you can retry. If only the flush after it fails, `Commit` also returns an
+  error, but the batch was stored and is now empty.
 - A batch buffers entirely in memory until `Commit` — keep sizes sane (a few
   thousand records, not millions).
 - A `Batch` is **not** safe for concurrent use, though the `DB` is.
@@ -535,8 +534,8 @@ writes it already had. Split larger values yourself.
 - **With `SyncInterval`, an error can be about an earlier write.** Once a background
   fsync has failed, every write returns `background fsync failed earlier: ...` until
   you close and reopen the database.
-- **After a failed log write, such as a full disk, close and reopen the database**
-  before writing more. See the known issues in §12.
+- **After a failed log write, such as a full disk, you can keep going.** The part
+  that was written is removed, and later writes are safe once there is space again.
 
 ### Errors at `Open`
 
@@ -688,11 +687,6 @@ Ranked by how likely they are to bite you.
 
 ### Known issues (open)
 
-- **A failed log write isn't undone.** If the disk fills up halfway through a
-  record, the partial record stays in the log. Later writes go after it and return
-  nil, but recovery stops at the partial record, so they are lost if the process
-  restarts before the next flush. After a failed write, close and reopen the
-  database, which cuts the partial record off.
 - **Windows power loss.** The segment rename is followed by a directory fsync on
   POSIX only. I have not tested rename durability on Windows under power loss.
   A process crash is not affected.
@@ -732,7 +726,7 @@ now refused.
 
 | Version       | Change                                                                                                                                           |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **v2.1.0**    | `SyncInterval`; automatic compaction with `CompactAfterSegments`; more in `Stats`; records over 64 MiB rejected; two compaction fixes for deleted keys coming back. Last feature release |
+| **v2.1.0**    | `SyncInterval`; automatic compaction with `CompactAfterSegments`; more in `Stats`; records over 64 MiB rejected; two compaction fixes for deleted keys coming back; two log fixes for writes lost after a failed write or a v1 upgrade. Last feature release |
 | **v2.0.0**    | `Options`/`OpenWith`; atomic `Batch`; `Get` returns an error; `Compact` returns `CompactionResult`; `Stats`, `Flush`, `Has`; empty keys rejected |
 | v1.0.4        | Bloom filter: packed bitset, probe-cycle fix. HTTP server layer removed — StrataKV became library-only                                           |
 | v1.0.0–v1.0.3 | Initial WAL, MemTable, segments, compaction, Bloom filters, and an HTTP API (since removed)                                                      |

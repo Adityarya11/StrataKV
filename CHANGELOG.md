@@ -2,7 +2,7 @@
 
 ## v2.1.0
 
-A write mode that doesn't wait for the disk, compaction that can run by itself, and three
+A write mode that doesn't wait for the disk, compaction that can run by itself, and five
 data-safety fixes. The two new features are off unless you ask for them, and the on-disk
 formats are unchanged, so v2.0.0 databases open as they are.
 
@@ -34,6 +34,12 @@ formats are unchanged, so v2.0.0 databases open as they are.
 - A key and value over 64 MiB together were accepted but couldn't be read back from disk, and
   once flushed they made every later `Compact` fail. `Put`, `Delete` and the `Batch` methods
   now return `ErrRecordTooLarge` and write nothing.
+- After a log write failed partway, for example on a full disk, later writes returned nil but
+  were lost if the program restarted before the next flush. Part of a failed batch could also be
+  applied. A failed write is now removed from the log.
+- After upgrading a v1 log, the first flush returned an error. On Linux it also left the log
+  without a header, so later writes were lost at the next restart. Restarting once after the
+  upgrade avoided it.
 
 ### Changed
 
