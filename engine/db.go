@@ -24,6 +24,15 @@ const walFileName = "0001.wal"
 // corruption undetectable.
 var ErrEmptyKey = errors.New("stratakv: key must not be empty")
 
+// MaxRecordSize is the most a key and its value can add up to: 64 MiB. A record
+// at exactly this size is accepted.
+const MaxRecordSize = storage.MaxRecordSize
+
+// ErrRecordTooLarge reports a write whose key and value add up to more than
+// MaxRecordSize. Nothing is written. A larger record could be stored but never
+// read back, because the decoder treats a length over the limit as corruption.
+var ErrRecordTooLarge = errors.New("stratakv: key and value exceed MaxRecordSize")
+
 // DB is an open StrataKV database.
 //
 // A DB is safe for concurrent use by multiple goroutines. Reads share a lock;
@@ -154,10 +163,14 @@ func (db *DB) nextSegmentName() string {
 
 // Put stores a value for a key. The write is logged and fsynced before the
 // buffer is touched, so a Put that returns nil has survived to disk. The value
-// is copied; the caller may reuse its buffer.
+// is copied; the caller may reuse its buffer. A key and value over MaxRecordSize
+// return ErrRecordTooLarge.
 func (db *DB) Put(key, value []byte) error {
 	if len(key) == 0 {
 		return ErrEmptyKey
+	}
+	if len(key)+len(value) > MaxRecordSize {
+		return ErrRecordTooLarge
 	}
 
 	db.mu.Lock()         // write lock
@@ -180,6 +193,9 @@ func (db *DB) Put(key, value []byte) error {
 func (db *DB) Delete(key []byte) error {
 	if len(key) == 0 {
 		return ErrEmptyKey
+	}
+	if len(key) > MaxRecordSize {
+		return ErrRecordTooLarge
 	}
 
 	db.mu.Lock()

@@ -23,10 +23,14 @@ func (db *DB) NewBatch() *Batch {
 	return &Batch{db: db}
 }
 
-// Put adds a write to the batch. Key and value are copied.
+// Put adds a write to the batch. Key and value are copied. A key and value over
+// MaxRecordSize return ErrRecordTooLarge and leave the batch unchanged.
 func (b *Batch) Put(key, value []byte) error {
 	if len(key) == 0 {
 		return ErrEmptyKey
+	}
+	if len(key)+len(value) > MaxRecordSize {
+		return ErrRecordTooLarge
 	}
 
 	b.records = append(b.records, storage.Record{
@@ -42,6 +46,9 @@ func (b *Batch) Put(key, value []byte) error {
 func (b *Batch) Delete(key []byte) error {
 	if len(key) == 0 {
 		return ErrEmptyKey
+	}
+	if len(key) > MaxRecordSize {
+		return ErrRecordTooLarge
 	}
 
 	b.records = append(b.records, storage.Record{

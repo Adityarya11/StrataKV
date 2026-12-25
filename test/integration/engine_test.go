@@ -130,6 +130,107 @@ func TestEmptyKeyRejected(t *testing.T) {
 	}
 }
 
+// checkOversizedWriteLeftNothing reopens dir after a rejected write to key and
+// checks that the database is still healthy. dir must already hold a segment,
+// so that Compact has something to merge.
+func checkOversizedWriteLeftNothing(t *testing.T, dir, key string) {
+	t.Helper()
+
+	db := open(t, dir)
+	defer db.Close()
+
+	if _, found := mustGet(t, db, key); found {
+		t.Errorf("rejected key %q is present after reopen", key)
+	}
+
+	mustPut(t, db, "after", "value")
+	if _, err := db.Compact(); err != nil {
+		t.Errorf("Compact after a rejected write: %v", err)
+	}
+
+	for _, normal := range []string{"before", "after"} {
+		if got, found := mustGet(t, db, normal); !found || got != "value" {
+			t.Errorf("Get(%q) = %q, %v; want \"value\", true", normal, got, found)
+		}
+	}
+}
+
+func TestOversizedPutRejected(t *testing.T) {
+	dir := t.TempDir()
+	db := open(t, dir)
+
+	mustPut(t, db, "before", "value")
+	if err := db.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// one byte over the limit once the key is counted
+	value := make([]byte, engine.MaxRecordSize)
+	if err := db.Put([]byte("k"), value); !errors.Is(err, engine.ErrRecordTooLarge) {
+		t.Errorf("Put of an oversized record = %v, want ErrRecordTooLarge", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	checkOversizedWriteLeftNothing(t, dir, "k")
+}
+
+func TestOversizedBatchPutRejected(t *testing.T) {
+	dir := t.TempDir()
+	db := open(t, dir)
+
+	mustPut(t, db, "before", "value")
+	if err := db.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	batch := db.NewBatch()
+	if err := batch.Put([]byte("batched"), []byte("value")); err != nil {
+		t.Fatalf("Batch.Put: %v", err)
+	}
+
+	value := make([]byte, engine.MaxRecordSize)
+	if err := batch.Put([]byte("k"), value); !errors.Is(err, engine.ErrRecordTooLarge) {
+		t.Errorf("Batch.Put of an oversized record = %v, want ErrRecordTooLarge", err)
+	}
+	if got := batch.Len(); got != 1 {
+		t.Errorf("Len = %d after a rejected Put, want 1", got)
+	}
+
+	// the write staged before the rejected one still commits
+	if err := batch.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if _, found := mustGet(t, db, "batched"); !found {
+		t.Error("a rejected Put lost the write staged before it")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	checkOversizedWriteLeftNothing(t, dir, "k")
+}
+
+func TestOversizedDeleteRejected(t *testing.T) {
+	db := open(t, t.TempDir())
+	defer db.Close()
+
+	key := make([]byte, engine.MaxRecordSize+1)
+
+	if err := db.Delete(key); !errors.Is(err, engine.ErrRecordTooLarge) {
+		t.Errorf("Delete of an oversized key = %v, want ErrRecordTooLarge", err)
+	}
+
+	batch := db.NewBatch()
+	if err := batch.Delete(key); !errors.Is(err, engine.ErrRecordTooLarge) {
+		t.Errorf("Batch.Delete of an oversized key = %v, want ErrRecordTooLarge", err)
+	}
+	if got := batch.Len(); got != 0 {
+		t.Errorf("Len = %d after a rejected Delete, want 0", got)
+	}
+}
+
 func TestDurabilityAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
 
