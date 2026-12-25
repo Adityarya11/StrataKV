@@ -705,7 +705,7 @@ code couldn't tell "nothing is there" from "something went wrong".
   `internal/storage/segment.go`)
 - **Test:** `TestOptimalSizingHoldsTargetRate` measures the rate from 100 to 50,000 keys.
 
-### And the five that v2.0.0 still had
+### And the six that v2.0.0 still had
 
 Found later and fixed in v2.1.0:
 
@@ -716,6 +716,7 @@ Found later and fixed in v2.1.0:
 | `Put` accepted a record over 64 MiB that couldn't be read back, and once flushed it made every `Compact` fail | the limit was only checked when reading | check when writing too | `TestOversizedPutRejected`, `TestOversizedBatchPutRejected`, `TestOversizedDeleteRejected` |
 | writes made after a failed log write were gone after a restart, although they had returned nil | the partial record stayed in the log and recovery stops at the first bad record | cut it off when the write fails | `TestFailedAppendKeepsLaterWrites`, `TestFailedResetKeepsLaterWrites` |
 | after upgrading a v1 log, the first flush failed, and on Linux later writes were gone after a restart | the upgraded log was reopened in append-only mode, where the header can't be rewritten | open it normally | `TestResetAfterMigrationKeepsLogUsable` |
+| on a 32-bit build, reads could return an old value | segments were sorted by a 64-bit difference squeezed into a 32-bit `int`, which overflows when they are more than about 2 seconds apart | compare the two numbers instead of subtracting | `TestSegmentsFarApartKeepTheirOrder` (fails only with `GOARCH=386`) |
 
 ## 9. What StrataKV doesn't do, and why
 
@@ -744,9 +745,6 @@ These are weaknesses in the current code, not choices.
   bytes.
 - **An empty `.seg` file is accepted** as a v1 segment with no records. A current segment cut to
   any other length is rejected.
-- **32-bit builds sort segments wrongly.** `sortSegments` puts a 64-bit difference into an `int`,
-  which is 32 bits there. Segments written more than about 2 seconds apart can end up in the wrong
-  order, and reads then return old values. 64-bit builds aren't affected.
 - **Leftover `.tmp` files are ignored and never removed.** They are safe to delete by hand while
   the database is closed.
 - **Power loss on Windows during a rename is untested.** Elsewhere `syncDir` asks the OS to make

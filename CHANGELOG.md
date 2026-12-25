@@ -2,7 +2,7 @@
 
 ## v2.1.0
 
-A write mode that doesn't wait for the disk, compaction that can run by itself, and five
+A write mode that doesn't wait for the disk, compaction that can run by itself, and six
 data-safety fixes. The two new features are off unless you ask for them, and the on-disk
 formats are unchanged, so v2.0.0 databases open as they are.
 
@@ -40,6 +40,8 @@ formats are unchanged, so v2.0.0 databases open as they are.
 - After upgrading a v1 log, the first flush returned an error. On Linux it also left the log
   without a header, so later writes were lost at the next restart. Restarting once after the
   upgrade avoided it.
+- On 32-bit builds, segments written more than about 2 seconds apart could be read in the wrong
+  order, so `Get` returned an old value. 64-bit builds weren't affected.
 
 ### Changed
 

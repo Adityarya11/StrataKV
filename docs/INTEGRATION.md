@@ -691,7 +691,7 @@ Ranked by how likely they are to bite you.
   POSIX only. I have not tested rename durability on Windows under power loss.
   A process crash is not affected.
 
-A few rarer ones, such as a damaged log header and 32-bit builds, are in
+A few rarer ones, such as a damaged log header, are in
 [`DESIGN.md`](DESIGN.md#gaps-i-know-of).
 
 ---
@@ -726,7 +726,7 @@ now refused.
 
 | Version       | Change                                                                                                                                           |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **v2.1.0**    | `SyncInterval`; automatic compaction with `CompactAfterSegments`; more in `Stats`; records over 64 MiB rejected; two compaction fixes for deleted keys coming back; two log fixes for writes lost after a failed write or a v1 upgrade. Last feature release |
+| **v2.1.0**    | `SyncInterval`; automatic compaction with `CompactAfterSegments`; more in `Stats`; records over 64 MiB rejected; two compaction fixes for deleted keys coming back; two log fixes for writes lost after a failed write or a v1 upgrade; segment order on 32-bit builds. Last feature release |
 | **v2.0.0**    | `Options`/`OpenWith`; atomic `Batch`; `Get` returns an error; `Compact` returns `CompactionResult`; `Stats`, `Flush`, `Has`; empty keys rejected |
 | v1.0.4        | Bloom filter: packed bitset, probe-cycle fix. HTTP server layer removed — StrataKV became library-only                                           |
 | v1.0.0–v1.0.3 | Initial WAL, MemTable, segments, compaction, Bloom filters, and an HTTP API (since removed)                                                      |
