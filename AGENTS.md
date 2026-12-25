@@ -18,8 +18,8 @@ Do one work item per session. Report, then stop.
 
 - Read every file you will touch, and the tests covering it. Post a plan of a
   few lines (files, functions, tests) before writing code.
-- Test first. Run the new test and confirm it fails *for the reason it
-  describes*. A compile error doesn't count, so declare new symbols first. Then
+- Test first. Run the new test and confirm it fails _for the reason it
+  describes_. A compile error doesn't count, so declare new symbols first. Then
   make it pass. Quote the failing line in your report.
 - Evidence over claims. "Tests pass" means you show the output. "Faster" means a
   file under `bench/results/` says so.
@@ -51,6 +51,7 @@ this repo. If you can't load it, stop and ask. Things specific to this repo:
   int).
 - Add sentinel errors only for conditions a caller can branch on.
 - New public API and new files listed in the active spec are pre-approved.
+- Use fff skill for the file searches and reading and replace use of grep completely.
 
 ## Invariants: do not break these
 
