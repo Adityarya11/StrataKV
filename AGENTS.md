@@ -12,7 +12,33 @@ whole spec at once. For work item `W(n)`, read only:
 - the `W(n)` section you were given
 - other sections only when your `W(n)` points to them
 
-Do one work item per session. Report, then stop.
+Do one work item at a time, with fresh context for each (a new session or a
+fresh subagent).
+
+## Autonomous runs
+
+Aditya reviews everything after the run, not during it. So don't ask
+questions. This overrides the "ask first" and "stop and ask" rules in
+`my-code-style` for this repo.
+
+- **When something is unclear:** pick the option that keeps the invariants
+  below and stays inside the spec's non-goals. Write the choice and one line of
+  reasoning under "Decisions I made" in your report, then carry on.
+- **Public API not in the spec:** allowed only if it is additive and the
+  smallest change that works. Record it as a decision.
+- **A result that contradicts the spec:** report the real number, never adjust
+  it to fit. If it changes a proposed decision, change the decision record.
+- **A flaky timing test:** make it robust (poll with a generous deadline). Never
+  skip or delete it.
+- **Hard stops, and the only ones:**
+  - the work would need an on-disk format change
+  - gates are still red after three honest attempts
+  - any push, tag, release, or destructive action outside this repo and
+    `../blan-backend`
+
+  On a hard stop, mark the item **Blocked** in the scorecard with the reason.
+  Skip the items that depend on it, continue with the ones that don't, and say
+  so in the final report.
 
 ## How to work
 
@@ -23,14 +49,9 @@ Do one work item per session. Report, then stop.
   make it pass. Quote the failing line in your report.
 - Evidence over claims. "Tests pass" means you show the output. "Faster" means a
   file under `bench/results/` says so.
-- Stop and ask when:
-  - a change touches public API not listed in the spec
-  - you would need to change an on-disk format
-  - a test still fails after three honest attempts
-  - a timing test fails even once in `-count=5`
-  - a result contradicts the spec
-  - the spec is ambiguous or wrong
 - Out-of-scope problems go under "Noticed, not fixed" in your report.
+- Run anything longer than a few minutes, such as benchmarks, in the
+  background with output going to a file. Poll the file, don't block on it.
 
 ## Git
 
@@ -111,4 +132,5 @@ After each work item, send:
 - the gate output
 - the failing-then-passing test lines
 - anything I should read closely
+- "Decisions I made"
 - "Noticed, not fixed"
