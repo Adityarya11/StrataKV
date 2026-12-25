@@ -29,6 +29,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	stratakv "github.com/Adityarya11/StrataKV/v2/engine"
 )
@@ -51,6 +52,10 @@ var mixes = map[string]mix{
 const (
 	keySize        = 64
 	recordOverhead = 13
+
+	// a flush holds several copies of the memtable, so this keeps a typo from
+	// using up all the RAM
+	maxMemtableKB = 256 << 10
 )
 
 type config struct {
@@ -62,6 +67,9 @@ type config struct {
 	warmup      time.Duration
 	dist        string
 	sync        string
+	syncEvery   time.Duration
+	memtableKB  int
+	autoCompact int
 	compactLoad bool
 	compactAt   int
 	targetOps   int
@@ -81,9 +89,12 @@ func main() {
 	flag.DurationVar(&cfg.duration, "duration", 15*time.Second, "measured window")
 	flag.DurationVar(&cfg.warmup, "warmup", 3*time.Second, "unmeasured warm-up before the window")
 	flag.StringVar(&cfg.dist, "dist", "zipfian", "key distribution: zipfian or uniform")
-	flag.StringVar(&cfg.sync, "sync", "never", "never or always")
+	flag.StringVar(&cfg.sync, "sync", "never", "never, always or interval")
+	flag.DurationVar(&cfg.syncEvery, "sync-every", 10*time.Millisecond, "fsync period for -sync interval")
+	flag.IntVar(&cfg.memtableKB, "memtable-kb", 1024, "memtable flush threshold in KiB")
+	flag.IntVar(&cfg.autoCompact, "auto-compact", 0, "let the engine compact after a flush that leaves this many segments (0 = never); each run rewrites the whole database, and -max-write-mb doesn't count that")
 	flag.BoolVar(&cfg.compactLoad, "compact-after-load", false, "compact once after the load phase")
-	flag.IntVar(&cfg.compactAt, "compact-at", 0, "compact whenever this many segments exist (0 = never)")
+	flag.IntVar(&cfg.compactAt, "compact-at", 0, "compact from the driver whenever this many segments exist (0 = never)")
 	flag.IntVar(&cfg.targetOps, "target-ops", 0, "throttle to this many operations/s across all clients (0 = unthrottled); keeps write volume predictable")
 	flag.Int64Var(&cfg.maxOps, "max-ops", 3_000_000, "stop after this many operations")
 	flag.Int64Var(&cfg.maxWriteMB, "max-write-mb", 128, "stop after writing this many MiB")
@@ -112,8 +123,16 @@ func (c *config) validate() (mix, error) {
 		return m, fmt.Errorf("-duration must be in [1s, 5m]")
 	case c.dist != "zipfian" && c.dist != "uniform":
 		return m, fmt.Errorf("-dist must be zipfian or uniform")
-	case c.sync != "never" && c.sync != "always":
-		return m, fmt.Errorf("-sync must be never or always")
+	case c.sync != "never" && c.sync != "always" && c.sync != "interval":
+		return m, fmt.Errorf("-sync must be never, always or interval")
+	case c.sync == "interval" && c.syncEvery <= 0:
+		return m, fmt.Errorf("-sync-every must be positive")
+	case c.memtableKB < 1 || c.memtableKB > maxMemtableKB:
+		return m, fmt.Errorf("-memtable-kb must be in [1, %d]", maxMemtableKB)
+	case c.autoCompact < 0 || c.autoCompact == 1:
+		return m, fmt.Errorf("-auto-compact must be 0 or at least 2")
+	case c.autoCompact > 0 && c.compactAt > 0:
+		return m, fmt.Errorf("use -auto-compact or -compact-at, not both")
 	case c.targetOps < 0:
 		return m, fmt.Errorf("-target-ops must be >= 0")
 	case c.maxWriteMB < 1 || c.maxWriteMB > 2048:
@@ -128,6 +147,41 @@ func (c *config) validate() (mix, error) {
 	}
 
 	return m, nil
+}
+
+// options turns the engine flags into engine options.
+func (c config) options() stratakv.Options {
+	opts := stratakv.DefaultOptions()
+	opts.SyncEvery = c.syncEvery
+	opts.MemTableSize = c.memtableKB << 10
+	opts.CompactAfterSegments = c.autoCompact
+
+	switch c.sync {
+	case "always":
+		opts.Sync = stratakv.SyncAlways
+	case "interval":
+		opts.Sync = stratakv.SyncInterval
+	default:
+		opts.Sync = stratakv.SyncNever
+	}
+
+	return opts
+}
+
+func syncLabel(c config) string {
+	if c.sync == "interval" {
+		return fmt.Sprintf("interval every %v", c.syncEvery)
+	}
+
+	return c.sync
+}
+
+func autoCompactLabel(segments int) string {
+	if segments == 0 {
+		return "off"
+	}
+
+	return fmt.Sprintf("at %d segments", segments)
 }
 
 func targetLabel(n int) string {
@@ -161,14 +215,7 @@ func run(cfg config) error {
 	}
 	defer os.RemoveAll(dir)
 
-	opts := stratakv.DefaultOptions()
-	if cfg.sync == "always" {
-		opts.Sync = stratakv.SyncAlways
-	} else {
-		opts.Sync = stratakv.SyncNever
-	}
-
-	db, err := stratakv.OpenWith(dir, opts)
+	db, err := stratakv.OpenWith(dir, cfg.options())
 	if err != nil {
 		return err
 	}
@@ -180,7 +227,8 @@ func run(cfg config) error {
 	}
 
 	fmt.Printf("workload   : %s\n", m.label)
-	fmt.Printf("records    : %d x %d B values, keys %d B, dist=%s, sync=%s\n", cfg.records, cfg.value, keySize, cfg.dist, cfg.sync)
+	fmt.Printf("records    : %d x %d B values, keys %d B, dist=%s, sync=%s\n", cfg.records, cfg.value, keySize, cfg.dist, syncLabel(cfg))
+	fmt.Printf("engine     : memtable %d KiB, auto-compact %s\n", cfg.memtableKB, autoCompactLabel(cfg.autoCompact))
 	fmt.Printf("clients    : %d (closed loop), warmup %v, window %v, GOMAXPROCS=%d, %s\n",
 		cfg.threads, cfg.warmup, cfg.duration, runtime.GOMAXPROCS(0), runtime.Version())
 	fmt.Printf("caps       : %d ops, %d MiB written, target %s\n", cfg.maxOps, cfg.maxWriteMB, targetLabel(cfg.targetOps))
@@ -208,6 +256,10 @@ func run(cfg config) error {
 	fmt.Printf("load       : %v (%.0f records/s), %d segments\n",
 		time.Since(loadStart).Round(time.Millisecond),
 		float64(cfg.records)/time.Since(loadStart).Seconds(), db.Stats().Segments)
+
+	if n := db.Stats().Compactions; n > 0 {
+		fmt.Printf("auto-compact: %d during the load\n", n)
+	}
 
 	if cfg.compactLoad {
 		start := time.Now()
@@ -260,7 +312,9 @@ func drive(cfg config, m mix, db *stratakv.DB, value []byte) error {
 	done := make(chan struct{})
 	var aux sync.WaitGroup
 
-	// sample the segment count once a second
+	autoCompactions := compactionLog{counted: db.Stats().Compactions}
+
+	// sample the segment count and look for automatic compactions once a second
 	aux.Add(1)
 	go func() {
 		defer aux.Done()
@@ -273,14 +327,31 @@ func drive(cfg config, m mix, db *stratakv.DB, value []byte) error {
 			case <-done:
 				return
 			case now := <-tick.C:
+				stats := db.Stats()
+
+				isNew := false
+				if cfg.autoCompact > 0 {
+					isNew = autoCompactions.observe(stats, time.Since(measureFrom))
+				}
+
 				if sec := int(now.Sub(measureFrom) / time.Second); sec >= 0 && sec < seconds {
-					n := db.Stats().Segments
 					seriesMu.Lock()
-					segments[sec] = n
+					segments[sec] = stats.Segments
+					if isNew { // it may have started a second or two earlier
+						compactMs[sec] += int(stats.LastCompaction.Duration.Milliseconds())
+					}
 					seriesMu.Unlock()
 				}
 			}
 		}
+	}()
+
+	// done stops this one too
+	var peakHeap uint64
+	aux.Add(1)
+	go func() {
+		defer aux.Done()
+		peakHeap = trackPeakHeap(done)
 	}()
 
 	var (
@@ -419,9 +490,16 @@ func drive(cfg config, m mix, db *stratakv.DB, value []byte) error {
 	close(done)
 	aux.Wait()
 
+	// the last poll can be up to a second old
+	if cfg.autoCompact > 0 {
+		autoCompactions.observe(db.Stats(), time.Since(measureFrom))
+	}
+
 	var samples []sample
+	var sampleBytes int64 // the driver's own share of the heap
 	for _, p := range perWorker {
 		samples = append(samples, p...)
+		sampleBytes += int64(cap(p)) * int64(unsafe.Sizeof(sample{}))
 	}
 
 	// if a cap ended the run early, divide by the time actually measured
@@ -457,6 +535,15 @@ func drive(cfg config, m mix, db *stratakv.DB, value []byte) error {
 	if cfg.compactAt > 0 {
 		fmt.Printf("compaction : %d during the window, %v total, longest %v (every read and write blocks while one runs)\n",
 			compactions, compactTotal.Round(time.Millisecond), compactMax.Round(time.Millisecond))
+	}
+	if cfg.autoCompact > 0 {
+		autoCompactions.print(os.Stdout)
+	}
+	fmt.Printf("peak heap  : %.1f MiB over the warm-up and window, about %.1f MiB of it the driver's own samples\n",
+		mib(int64(peakHeap)), mib(sampleBytes))
+	if stats.AutoCompactionFailures > 0 {
+		fmt.Printf("WARNING    : %d automatic compactions failed, last error: %v\n",
+			stats.AutoCompactionFailures, stats.AutoCompactionErr)
 	}
 	if n := st.misses.Load(); n > 0 {
 		fmt.Printf("WARNING    : %d reads of loaded keys returned not-found\n", n)
