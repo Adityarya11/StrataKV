@@ -86,7 +86,7 @@ func (b *Batch) Commit() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	if err := db.wal.Append(b.records, db.opts.Sync == SyncAlways); err != nil {
+	if err := db.appendLogLocked(b.records); err != nil {
 		return fmt.Errorf("log batch of %d writes: %w", len(b.records), err)
 	}
 

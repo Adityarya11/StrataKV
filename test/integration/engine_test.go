@@ -620,6 +620,9 @@ func TestInvalidOptionsRejected(t *testing.T) {
 		"rate of zero":      {MemTableSize: 1 << 20, FilterFalsePositiveRate: 0},
 		"rate of one":       {MemTableSize: 1 << 20, FilterFalsePositiveRate: 1},
 		"unknown sync mode": {MemTableSize: 1 << 20, FilterFalsePositiveRate: 0.01, Sync: 99},
+		"interval sync without a period": {
+			MemTableSize: 1 << 20, FilterFalsePositiveRate: 0.01, Sync: engine.SyncInterval, SyncEvery: 0,
+		},
 		"negative compaction trigger": {
 			MemTableSize: 1 << 20, FilterFalsePositiveRate: 0.01, CompactAfterSegments: -1,
 		},

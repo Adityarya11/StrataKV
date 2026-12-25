@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Adityarya11/StrataKV/v2/internal/memtable"
@@ -68,6 +69,25 @@ type DB struct {
 
 	// removeFile is os.Remove. Tests replace it to stop a cleanup partway.
 	removeFile func(string) error
+
+	// syncLog is wal.Sync. Tests replace it, before their first write, to count
+	// background fsyncs or make one fail.
+	syncLog func() error
+
+	// unsynced is set by every write under SyncInterval, and cleared by the
+	// background goroutine just before it fsyncs.
+	unsynced atomic.Bool
+
+	// stopSync ends the background goroutine, which closes syncDone on its way
+	// out. Only Close closes stopSync, and it then sets it to nil. Both are nil
+	// in the other modes.
+	stopSync chan struct{}
+	syncDone chan struct{}
+
+	// syncErr is the first background fsync failure. It has its own lock because
+	// the goroutine must never take mu: Close holds mu while waiting for it.
+	syncErrMu sync.Mutex
+	syncErr   error
 }
 
 // Open mounts a database at dataDir with DefaultOptions, creating the
@@ -106,6 +126,7 @@ func OpenWith(dataDir string, opts Options) (*DB, error) {
 		return nil, err
 	}
 	db.wal = wal
+	db.syncLog = wal.Sync
 
 	report, err := wal.Recover(func(tombstone bool, key, value []byte) {
 		if tombstone {
@@ -120,6 +141,13 @@ func OpenWith(dataDir string, opts Options) (*DB, error) {
 	}
 
 	db.lastRecovery = report
+
+	// only now: recovering a legacy log replaces its file handle
+	if opts.Sync == SyncInterval {
+		db.stopSync = make(chan struct{})
+		db.syncDone = make(chan struct{})
+		go db.syncPeriodically(db.stopSync, db.syncDone)
+	}
 
 	return db, nil
 }
@@ -170,9 +198,71 @@ func (db *DB) nextSegmentName() string {
 	return storage.SegmentName(seq)
 }
 
-// Put stores a value for a key. The write is logged and fsynced before the
-// buffer is touched, so a Put that returns nil has survived to disk. The value
-// is copied; the caller may reuse its buffer. A key and value over MaxRecordSize
+// syncPeriodically fsyncs the log every SyncEvery if anything was written. It
+// runs until stop is closed or an fsync fails, then closes done.
+func (db *DB) syncPeriodically(stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+
+	ticker := time.NewTicker(db.opts.SyncEvery)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+
+		// clear the flag before the fsync, not after: a write that lands during
+		// the fsync sets it again and the next tick covers it
+		if !db.unsynced.Swap(false) {
+			continue
+		}
+
+		if err := db.syncLog(); err != nil {
+			db.syncErrMu.Lock()
+			db.syncErr = err
+			db.syncErrMu.Unlock()
+
+			// no retry: the OS may have dropped the unwritten pages, so a later
+			// fsync could succeed without them
+			return
+		}
+	}
+}
+
+// backgroundSyncError returns the first background fsync failure, or nil if
+// there was none.
+func (db *DB) backgroundSyncError() error {
+	db.syncErrMu.Lock()
+	defer db.syncErrMu.Unlock()
+
+	return db.syncErr
+}
+
+// appendLogLocked logs the records as one group, fsynced as the sync mode asks.
+// Caller holds db.mu.
+func (db *DB) appendLogLocked(records []storage.Record) error {
+	if err := db.backgroundSyncError(); err != nil {
+		return fmt.Errorf("background fsync failed earlier: %w", err)
+	}
+	if err := db.wal.Append(records, db.opts.Sync == SyncAlways); err != nil {
+		return err
+	}
+
+	// after the append: set any earlier, a tick could clear the flag and fsync
+	// before the record is in the file
+	if db.opts.Sync == SyncInterval {
+		db.unsynced.Store(true)
+	}
+
+	return nil
+}
+
+// Put stores a value for a key. The write is logged before the buffer is
+// touched. Under SyncAlways it is also fsynced, so a Put that returns nil has
+// survived to disk; the other modes promise less, see SyncMode. The value is
+// copied; the caller may reuse its buffer. A key and value over MaxRecordSize
 // return ErrRecordTooLarge.
 func (db *DB) Put(key, value []byte) error {
 	if len(key) == 0 {
@@ -185,10 +275,7 @@ func (db *DB) Put(key, value []byte) error {
 	db.mu.Lock()         // write lock
 	defer db.mu.Unlock() // write unlock
 
-	if err := db.wal.Append(
-		[]storage.Record{{Key: key, Value: value}},
-		db.opts.Sync == SyncAlways,
-	); err != nil {
+	if err := db.appendLogLocked([]storage.Record{{Key: key, Value: value}}); err != nil {
 		return fmt.Errorf("log put: %w", err)
 	}
 	db.mem.Put(key, value)
@@ -210,10 +297,7 @@ func (db *DB) Delete(key []byte) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	if err := db.wal.Append(
-		[]storage.Record{{Tombstone: true, Key: key}},
-		db.opts.Sync == SyncAlways,
-	); err != nil {
+	if err := db.appendLogLocked([]storage.Record{{Tombstone: true, Key: key}}); err != nil {
 		return fmt.Errorf("log delete: %w", err)
 	}
 	db.mem.Delete(key)
@@ -355,6 +439,8 @@ type Stats struct {
 	LastCompaction         CompactionResult // last successful compaction
 	AutoCompactionErr      error            // last automatic failure; nil after a success
 
+	SyncErr error // first background fsync failure
+
 	Recovery storage.RecoveryReport
 }
 
@@ -374,6 +460,8 @@ func (db *DB) Stats() Stats {
 		LastCompaction:         db.lastCompaction,
 		AutoCompactionErr:      db.autoCompactionErr,
 
+		SyncErr: db.backgroundSyncError(),
+
 		Recovery: db.lastRecovery,
 	}
 
@@ -387,12 +475,24 @@ func (db *DB) Stats() Stats {
 	return s
 }
 
-// Close flushes and closes the write-ahead log. Buffered writes are left in
-// the log -- already durable, replayed by the next Open. Call Flush first to
-// consolidate them into a segment.
+// Close fsyncs and closes the write-ahead log. Buffered writes are left in the
+// log, durable once Close returns nil, and replayed by the next Open. Call Flush
+// first to consolidate them into a segment. Under SyncInterval it also stops the
+// background fsync, and returns its error if one failed.
 func (db *DB) Close() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	return db.wal.Close()
+	if db.stopSync != nil {
+		close(db.stopSync)
+		<-db.syncDone
+		db.stopSync = nil // a second Close must not close it again
+	}
+
+	closeErr := db.wal.Close()
+	if err := db.backgroundSyncError(); err != nil {
+		return errors.Join(fmt.Errorf("background fsync failed earlier: %w", err), closeErr)
+	}
+
+	return closeErr
 }

@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"time"
 )
 
 // SyncMode says when the write-ahead log is flushed to disk.
@@ -16,10 +17,24 @@ const (
 
 	// SyncNever leaves writes in the OS page cache and only fsyncs on Flush,
 	// Compact and Close. It is much faster, but writes since the last sync are
-	// lost if the machine loses power or the process is killed. A clean Close
-	// loses nothing. Fine for data you can regenerate, like a compile cache;
-	// not for the only copy of anything.
+	// lost if the machine loses power or the OS crashes. If only the process
+	// dies, nothing is lost, and a clean Close loses nothing. Fine for data you
+	// can regenerate, like a compile cache; not for the only copy of anything.
 	SyncNever
+
+	// SyncInterval leaves writes in the OS page cache like SyncNever, and a
+	// background goroutine fsyncs the log every SyncEvery if anything was
+	// written. A power cut or an OS crash loses at most the writes that returned
+	// in the last SyncEvery, plus the time one fsync takes. If only the process
+	// dies, nothing is lost.
+	//
+	// A write that arrives during a background fsync waits for it to finish.
+	//
+	// If a background fsync fails, the log can't be trusted any more: every
+	// later write returns the error, and so does Close. Stats reports it in
+	// SyncErr. Reads keep working. The error stays until the database is
+	// reopened.
+	SyncInterval
 )
 
 func (m SyncMode) String() string {
@@ -28,6 +43,8 @@ func (m SyncMode) String() string {
 		return "always"
 	case SyncNever:
 		return "never"
+	case SyncInterval:
+		return "interval"
 	default:
 		return fmt.Sprintf("SyncMode(%d)", int(m))
 	}
@@ -46,6 +63,11 @@ type Options struct {
 
 	// Sync is the durability mode. Default SyncAlways.
 	Sync SyncMode
+
+	// SyncEvery is how often the log is fsynced under SyncInterval, where it
+	// must be positive. The other modes ignore it. Shorter loses less in a power
+	// cut and fsyncs more often. Default 10ms.
+	SyncEvery time.Duration
 
 	// FilterFalsePositiveRate is the Bloom filter's target false-positive rate
 	// for each segment. Lower is more accurate and uses more memory: about 9.6
@@ -79,6 +101,7 @@ func DefaultOptions() Options {
 	return Options{
 		MemTableSize:            1 << 20, // 1 MiB
 		Sync:                    SyncAlways,
+		SyncEvery:               10 * time.Millisecond,
 		FilterFalsePositiveRate: 0.01,
 	}
 }
@@ -94,8 +117,12 @@ func (o Options) validate() error {
 		return fmt.Errorf("%w: FilterFalsePositiveRate must be in (0,1), got %v",
 			ErrInvalidOptions, o.FilterFalsePositiveRate)
 	}
-	if o.Sync != SyncAlways && o.Sync != SyncNever {
+	if o.Sync != SyncAlways && o.Sync != SyncNever && o.Sync != SyncInterval {
 		return fmt.Errorf("%w: unknown Sync mode %d", ErrInvalidOptions, int(o.Sync))
+	}
+	if o.Sync == SyncInterval && o.SyncEvery <= 0 {
+		return fmt.Errorf("%w: SyncEvery must be positive with SyncInterval, got %s",
+			ErrInvalidOptions, o.SyncEvery)
 	}
 	if o.CompactAfterSegments < 0 || o.CompactAfterSegments == 1 {
 		return fmt.Errorf("%w: CompactAfterSegments must be 0 or at least 2, got %d",
