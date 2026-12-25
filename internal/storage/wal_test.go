@@ -282,6 +282,49 @@ func TestLegacyWALMigration(t *testing.T) {
 	}
 }
 
+func TestResetAfterMigrationKeepsLogUsable(t *testing.T) {
+	// the first flush after an upgrade resets a log that was just migrated.
+	// Reset used to fail there, and on Linux it left the log without a header,
+	// so every later write was lost at the next open
+	path := filepath.Join(t.TempDir(), "legacy.wal")
+
+	// one record in the old format: flags, key length, value length, key, value
+	legacy := []byte{0, 1, 0, 0, 0, 3, 0, 0, 0, 'k', 'o', 'l', 'd'}
+	if err := os.WriteFile(path, legacy, 0o644); err != nil {
+		t.Fatalf("seed legacy WAL: %v", err)
+	}
+
+	w, err := OpenWAL(path)
+	if err != nil {
+		t.Fatalf("OpenWAL on legacy file: %v", err)
+	}
+	defer w.Close()
+
+	if got, report := collect(t, w); len(got) != 1 || !report.MigratedFromLegacy {
+		t.Fatalf("replayed %d records, migrated = %v; want 1, true", len(got), report.MigratedFromLegacy)
+	}
+
+	if err := w.Reset(); err != nil {
+		t.Errorf("Reset after migration: %v", err)
+	}
+	if err := w.Write(false, []byte("after"), []byte("flush")); err != nil {
+		t.Fatalf("Write after Reset: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := OpenWAL(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+
+	if got, _ := collect(t, reopened); len(got) != 1 || string(got[0].Key) != "after" {
+		t.Errorf("replayed %+v, want only the write after Reset", got)
+	}
+}
+
 func TestResetKeepsLogUsable(t *testing.T) {
 	w, path := newWAL(t)
 

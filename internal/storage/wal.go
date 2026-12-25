@@ -402,7 +402,9 @@ func (w *WAL) rewrite(records []Record) error {
 	}
 	syncDir(filepath.Dir(w.path))
 
-	reopened, err := os.OpenFile(w.path, os.O_RDWR|os.O_APPEND, 0o644)
+	// not O_APPEND: Reset truncates the file and writes the header at offset 0,
+	// and an append-only handle can't do either on every platform
+	reopened, err := os.OpenFile(w.path, os.O_RDWR, 0o644)
 	if err != nil {
 		return fmt.Errorf("reopen rewritten WAL: %w", err)
 	}
@@ -410,7 +412,7 @@ func (w *WAL) rewrite(records []Record) error {
 	w.file = reopened
 	w.size = int64(len(buf))
 
-	return nil
+	return w.seekToEnd()
 }
 
 // Reset empties the log once its contents are safe in a segment. It truncates
