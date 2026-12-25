@@ -5,6 +5,7 @@
 package engine
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -185,7 +186,8 @@ func (db *DB) loadSegments() error {
 // sortSegments orders the index newest first. Caller must hold db.mu.
 func (db *DB) sortSegments() {
 	slices.SortFunc(db.segments, func(a, b *storage.Segment) int {
-		return int(b.Sequence() - a.Sequence())
+		// not a subtraction: the difference overflows a 32-bit int
+		return cmp.Compare(b.Sequence(), a.Sequence())
 	})
 }
 
